@@ -1,6 +1,6 @@
 id=pocof6pro_gtav_booster
-name=Poco F6 Pro GTA V Booster (HyperOS 2 / 12GB)
-version=v2.0
-versionCode=20
+name=Poco F6 Pro GTA V Booster v3 (HyperOS 2 / 12GB)
+version=v3.0
+versionCode=30
 author=b0urbonn
-description=Per-game root booster for Project Fuzzy GTA V (com.thegwchr.fuzzy) on Poco F6 Pro (SM8550 / Adreno 740 / 12GB): HyperOS sconfig=10 thermal profile, Adreno 740 min-clock floor, lz4 ZRAM/VM tuning, auto dxvk.conf deployment & Android 15 LMK protection while playing. Never touches system GPU libs.
+description=v3 per-game root booster for Project Fuzzy GTA V (com.thegwchr.fuzzy) on Poco F6 Pro (SM8550 / Adreno 740 / 12GB): HyperOS sconfig=10 thermal profile, Adreno 740 min-clock floor, SM8550 policy3/policy7 + Cortex-X3 cpuset unlock, auto v3 dxvk.conf upgrade & Android 15 LMK protection.

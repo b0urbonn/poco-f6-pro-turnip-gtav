@@ -5,6 +5,7 @@ on:
     branches: ["main"]
     paths:
       - "patches/**"
+      - "scripts/**"
       - "magisk-booster/**"
       - "build.sh"
       - "config.env"
@@ -13,9 +14,13 @@ on:
   workflow_dispatch:
     inputs:
       mesa_ref:
-        description: "Mesa Git tag or branch (blank = config.env default, e.g. mesa-26.3.1 or main)"
+        description: "Stable Mesa Git tag/branch (blank = config.env default, e.g. mesa-26.3.1)"
         required: false
         default: ""
+      bleeding_ref:
+        description: "Bleeding-edge Mesa branch (default = main, or 'none' to skip)"
+        required: false
+        default: "main"
 
 permissions:
   contents: write
@@ -25,7 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Load build configuration
         id: cfg
@@ -33,13 +38,15 @@ jobs:
           source config.env
           REF="${{ github.event.inputs.mesa_ref }}"
           REF="${REF:-$MESA_REF}"
+          BLEED="${{ github.event.inputs.bleeding_ref }}"
+          BLEED="${BLEED:-main}"
           SHA="$(git ls-remote "$MESA_REPO" "$REF" | awk '{print $1}' | head -n 1 | cut -c1-7)"
-          if [ -z "$SHA" ]; then
-            SHA="custom"
-          fi
+          SHA="${SHA:-custom}"
+          MAIN_SHA="$(git ls-remote "$MESA_REPO" "$BLEED" 2>/dev/null | awk '{print $1}' | head -n 1 | cut -c1-7 || true)"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "bleed=$BLEED" >> "$GITHUB_OUTPUT"
           echo "ndk=$NDK_VERSION" >> "$GITHUB_OUTPUT"
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}-${MAIN_SHA:-none}" >> "$GITHUB_OUTPUT"
 
       - name: Install build dependencies
         run: |
@@ -61,25 +68,25 @@ jobs:
           echo "ndk-path=$RUNNER_TEMP/$NDK_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.ccache
-          key: ccache-turnip-a740-${{ steps.cfg.outputs.ref }}-${{ steps.cfg.outputs.sha }}
+          key: ccache-turnip-v3-a740-${{ steps.cfg.outputs.sha }}
           restore-keys: |
-            ccache-turnip-a740-${{ steps.cfg.outputs.ref }}-
+            ccache-turnip-v3-a740-
             ccache-turnip-a740-
 
-      - name: Compile & package Turnip drivers
+      - name: Compile & package Turnip v3 drivers + Root Booster
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          chmod +x ./build.sh
-          ./build.sh "${{ steps.cfg.outputs.ref }}"
+          chmod +x ./build.sh ./scripts/apply_v3_tunings.py
+          ./build.sh "${{ steps.cfg.outputs.ref }}" "${{ steps.cfg.outputs.bleed }}"
 
-      - name: Upload AdrenoTools driver artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload AdrenoTools driver & Root Booster artifacts
+        uses: actions/upload-artifact@v6
         with:
-          name: Turnip-PocoF6Pro-A740-GTAV-${{ steps.cfg.outputs.ref }}-${{ steps.cfg.outputs.sha }}
+          name: Turnip-v3-PocoF6Pro-A740-GTAV-${{ steps.cfg.outputs.sha }}
           path: |
             dist/*.zip
             dist/dxvk.conf
@@ -92,22 +99,24 @@ jobs:
           BUILD_VER="$(cat dist/build_version.txt)"
           TAG="turnip-a740-${BUILD_VER}"
           cat <<'EOF' > "$RUNNER_TEMP/release_notes.md"
-          Custom **v2** Mesa Turnip AdrenoTools driver + Root Companion Booster built for **Poco F6 Pro (12 GB / 512 GB, Snapdragon 8 Gen 2 / Adreno 740)** running **Xiaomi.eu HyperOS 2.0.217.0** and **Project Fuzzy GTA V (`com.thegwchr.fuzzy`)**.
+          **v3 Release** — Audited, fixed, and upgraded for **Poco F6 Pro (12 GB / 512 GB, Snapdragon 8 Gen 2 / Adreno 740)** on **Xiaomi.eu HyperOS 2.0.217.0** running **Project Fuzzy GTA V (`com.thegwchr.fuzzy`)**.
 
-          ### 1. Turnip Driver (Import inside Fuzzy GTA V Launcher — Do NOT extract)
-          - **`Turnip-PocoF6Pro-A740-GTAV-v2-HyperOS2-12GB-*.zip` (Recommended for HyperOS 2.0.217.0)**:
-            - Real Clang **ThinLTO** + ARMv8.2/v9 ISA optimization (`fp16+dotprod+rcpc+crypto`)
-            - **4-thread parallel shader/pipeline compilation** (`tu_pipeline.cc`) for smoother driving across Los Santos
-            - **KGSL high-priority draw context** + retired fence timestamp cache
-            - **HyperOS 2 Adreno 740 UBWC fix** + `IOCOHERENT` cached RAM + **35% (~4 GB) UMA VRAM cap** for 12 GB RAM
-          - **`Turnip-PocoF6Pro-A740-GTAV-v2-LegacyBlob-12GB-*.zip`**: Fallback only for older `v6xx` GPU firmware.
+          ### 1. Choose Your Turnip v3 Driver (Import inside Fuzzy — Do NOT extract)
+          - **`*v3-HyperOS2-Mesa27-Fast-*.zip` (Recommended for Max FPS)**:
+            - Built from **Mesa 27.0 (`main`)**, adding upstream's newest Adreno 740 hardware descriptor prefetching (`max_desc_prefetches_fs=16`) + `has_resbase` + 3 MB GMEM tuning on top of all v3 optimizations.
+          - **`*v3-HyperOS2-Stable-*.zip` (Rock-Solid Baseline)**:
+            - Built from **Mesa 26.3.1** stable tag with all v3 fixes & optimizations.
 
-          ### 2. Root Companion Module (Flash in Magisk / KernelSU / APatch)
-          - **`PocoF6Pro-GTAV-HyperOS2-12GB-RootBooster-Magisk-KSU.zip`**:
-            - Safe per-game daemon (never modifies system `/vendor/lib64/hw/vulkan.adreno.so`)
-            - Automatically applies `sconfig=10` Game thermal profile, Adreno 740 ~400 MHz min-clock floor, Android 15 Phantom/LMK protection (`oom_score_adj = -800`), and auto-deploys 12 GB `dxvk.conf` into `com.thegwchr.fuzzy` **only while GTA V is running**, restoring stock battery-saving settings on exit.
+          ### What's Fixed & Upgraded in v3:
+          1. **Unconditional Fuzzy GTA V `driconf` Profile**: Activates `IOCOHERENT` cached RAM, concurrent binning, D3D11 round-to-nearest-even texcoords, OOB UBO safety, and fast `D24S8` shadow border colors **even when Project Fuzzy's native ARM64 RAGE renderer omits `pEngineName="DXVK"`**.
+          2. **Safer 12 GB UMA Memory Architecture**: Raises Turnip's hard Vulkan allocation ceiling from `35%` (~3.99 GB, which could hit `VK_ERROR_OUT_OF_DEVICE_MEMORY` on full-map flights) to **`48%` (~5.5 GB)**, paired with fixed **`dxgi.maxDeviceMemory = 3072`** soft streaming budget.
+          3. **Verified KGSL Ringbuffer 0 (`RB0`) Preemption + Fence Cache + 4-Thread Parallel Shaders + ThinLTO**.
+          4. **Root Booster v3 (`PocoF6Pro-GTAV-HyperOS2-12GB-RootBooster-v3-Magisk-KSU.zip`)**:
+             - Fixed SM8550 CPU cluster boosting (`policy3` A710/A715 + `policy7` Cortex-X3 instead of `policy4`)
+             - Unlocks `/dev/cpuset/top-app/cpus` (`0-7`) during gameplay so `joyose` never parks the 3.19 GHz Cortex-X3 core
+             - Auto-upgrades any older v1/v2 `dxvk.conf` inside `com.thegwchr.fuzzy` to v3 (`dxgi.maxDeviceMemory`, `d3d11.relaxedBarriers = False`).
           EOF
           gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" dist/*.zip dist/dxvk.conf \
-            --title "Poco F6 Pro Turnip v2 + HyperOS 2 Root Booster — ${BUILD_VER}" \
+            --title "Poco F6 Pro Turnip v3 (Mesa 27 Fast + 26.3.1 Stable) & Root Booster v3" \
             --notes-file "$RUNNER_TEMP/release_notes.md"
