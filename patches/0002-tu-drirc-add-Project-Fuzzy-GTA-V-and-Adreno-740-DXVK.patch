@@ -1,0 +1,59 @@
+From ff7e8ebc0236e1aeaaf9f4c830bc32fc557e71bf Mon Sep 17 00:00:00 2001
+From: b0urbonn <b0urbonn@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:40:58 +0800
+Subject: [PATCH 2/4] tu/drirc: add Project Fuzzy GTA V and Adreno 740 DXVK
+ optimizations
+
+---
+ src/freedreno/vulkan/00-turnip-defaults.conf | 25 ++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/src/freedreno/vulkan/00-turnip-defaults.conf b/src/freedreno/vulkan/00-turnip-defaults.conf
+index 7984458..ae0fa37 100644
+--- a/src/freedreno/vulkan/00-turnip-defaults.conf
++++ b/src/freedreno/vulkan/00-turnip-defaults.conf
+@@ -1,14 +1,20 @@
+ <?xml version="1.0"?>
+ <driconf>
+     <device driver="turnip">
+-        <!-- Up to DXVK version 2.3.0 -->
+-        <engine engine_name_match="DXVK" engine_versions="0:8400896">
++        <!-- DXVK (all versions) on Android / ARM64 translation layers -->
++        <engine engine_name_match="DXVK">
+             <!--
+                 See: https://github.com/doitsujin/dxvk/issues/3861
+-
+-                The shader-defined array size is entirely meaningless in D3D.
++                D3D11 shaders (such as RAGE engine in GTA V) perform indirect UBO
++                reads beyond declared array sizes regardless of DXVK version.
+             -->
+             <option name="tu_allow_oob_indirect_ubo_loads" value="true" />
++            <!--
++                Promote uncached host-visible allocations to hardware IO-coherent
++                cached memory (KGSL_MEMFLAGS_IOCOHERENT | WRITEBACK) on Adreno 740,
++                avoiding severe ARM64 write-combine read/atomic stalls in translated games.
++            -->
++            <option name="tu_override_uncached_as_cache_coherent" value="true" />
+         </engine>
+         <engine engine_name_match="DXVK|vkd3d">
+             <!--
+@@ -137,5 +143,16 @@
+              -->
+              <option name="force_vk_vendor" value="0x1002" />
+         </application>
++        <application name="Grand Theft Auto V (Project Fuzzy / Android)" application_name_match="(GTA5|GTAV|PlayGTAV|Grand Theft Auto V|fuzzy)">
++            <!-- Ensure RAGE / Project Fuzzy receives full D3D11 + Adreno 740 IO-coherent
++                 and SYSMEM optimizations even when wrapped without a standard DXVK engine tag.
++            -->
++            <option name="tu_allow_oob_indirect_ubo_loads" value="true" />
++            <option name="tu_enable_fast_border_color_for_undefined_formats" value="true" />
++            <option name="tu_use_tex_coord_round_nearest_even_mode" value="true" />
++            <option name="tu_emulate_alpha_to_coverage" value="true" />
++            <option name="tu_override_uncached_as_cache_coherent" value="true" />
++            <option name="tu_autotune_algorithm" value="prefer_sysmem" />
++        </application>
+     </device>
+ </driconf>
+-- 
+2.54.0 (Apple Git-157)
+

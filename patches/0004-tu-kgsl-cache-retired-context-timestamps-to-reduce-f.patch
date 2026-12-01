@@ -1,0 +1,168 @@
+From 6133adbea627a7f126f00e16b3110f01d7fd72be Mon Sep 17 00:00:00 2001
+From: b0urbonn <b0urbonn@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:40:58 +0800
+Subject: [PATCH 4/4] tu/kgsl: cache retired context timestamps to reduce fence
+ poll ioctls
+
+---
+ src/freedreno/vulkan/tu_knl_kgsl.cc | 91 ++++++++++++++++++++++++++++-
+ 1 file changed, 90 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 8a64836..4bed113 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -7,6 +7,7 @@
+ #include <fcntl.h>
+ #include <linux/dma-heap.h>
+ #include <poll.h>
++#include <pthread.h>
+ #include <stdint.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+@@ -47,6 +48,9 @@ safe_ioctl(int fd, unsigned long request, void *arg)
+    return ret;
+ }
+ 
++static void
++kgsl_ts_cache_invalidate(const struct tu_device *dev, unsigned int context_id);
++
+ static int
+ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+ {
+@@ -61,6 +65,7 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+       return ret;
+ 
+    queue->msm_queue_id = req.drawctxt_id;
++   kgsl_ts_cache_invalidate(dev, queue->msm_queue_id);
+ 
+    return 0;
+ }
+@@ -68,6 +73,8 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+ static void
+ kgsl_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
+ {
++   kgsl_ts_cache_invalidate(dev, queue->msm_queue_id);
++
+    struct kgsl_drawctxt_destroy req = {
+       .drawctxt_id = queue->msm_queue_id,
+    };
+@@ -859,9 +866,84 @@ kgsl_timestamp_error(
+                     operation, context_id, timestamp, error, strerror(error));
+ }
+ 
++struct kgsl_ts_cache_entry {
++   const struct tu_device *dev;
++   unsigned int context_id;
++   uint32_t retired_ts;
++   bool valid;
++};
++
++static pthread_mutex_t kgsl_ts_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct kgsl_ts_cache_entry kgsl_ts_cache[16];
++
++static void
++kgsl_ts_cache_invalidate(const struct tu_device *dev, unsigned int context_id)
++{
++   pthread_mutex_lock(&kgsl_ts_cache_mutex);
++   for (unsigned i = 0; i < ARRAY_SIZE(kgsl_ts_cache); i++) {
++      if (kgsl_ts_cache[i].valid &&
++          kgsl_ts_cache[i].dev == dev &&
++          kgsl_ts_cache[i].context_id == context_id) {
++         kgsl_ts_cache[i].valid = false;
++      }
++   }
++   pthread_mutex_unlock(&kgsl_ts_cache_mutex);
++}
++
++static bool
++kgsl_ts_cache_satisfied(const struct tu_device *dev,
++                        unsigned int context_id,
++                        uint32_t target_ts)
++{
++   bool satisfied = false;
++   pthread_mutex_lock(&kgsl_ts_cache_mutex);
++   for (unsigned i = 0; i < ARRAY_SIZE(kgsl_ts_cache); i++) {
++      if (kgsl_ts_cache[i].valid &&
++          kgsl_ts_cache[i].dev == dev &&
++          kgsl_ts_cache[i].context_id == context_id) {
++         satisfied = timestamp_cmp(kgsl_ts_cache[i].retired_ts, target_ts);
++         break;
++      }
++   }
++   pthread_mutex_unlock(&kgsl_ts_cache_mutex);
++   return satisfied;
++}
++
++static void
++kgsl_ts_cache_update(const struct tu_device *dev,
++                     unsigned int context_id,
++                     uint32_t retired_ts)
++{
++   pthread_mutex_lock(&kgsl_ts_cache_mutex);
++   int free_slot = -1;
++   for (unsigned i = 0; i < ARRAY_SIZE(kgsl_ts_cache); i++) {
++      if (kgsl_ts_cache[i].valid &&
++          kgsl_ts_cache[i].dev == dev &&
++          kgsl_ts_cache[i].context_id == context_id) {
++         if (timestamp_cmp(retired_ts, kgsl_ts_cache[i].retired_ts))
++            kgsl_ts_cache[i].retired_ts = retired_ts;
++         pthread_mutex_unlock(&kgsl_ts_cache_mutex);
++         return;
++      }
++      if (!kgsl_ts_cache[i].valid && free_slot < 0)
++         free_slot = static_cast<int>(i);
++   }
++
++   unsigned slot = free_slot >= 0 ? static_cast<unsigned>(free_slot)
++                                  : (context_id & (ARRAY_SIZE(kgsl_ts_cache) - 1));
++   kgsl_ts_cache[slot].dev = dev;
++   kgsl_ts_cache[slot].context_id = context_id;
++   kgsl_ts_cache[slot].retired_ts = retired_ts;
++   kgsl_ts_cache[slot].valid = true;
++   pthread_mutex_unlock(&kgsl_ts_cache_mutex);
++}
++
+ static VkResult
+ kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned int timestamp)
+ {
++   if (kgsl_ts_cache_satisfied(device, context_id, timestamp))
++      return VK_SUCCESS;
++
+    struct kgsl_cmdstream_readtimestamp_ctxtid read = {
+       .context_id = context_id,
+       .type = KGSL_TIMESTAMP_RETIRED,
+@@ -871,6 +953,8 @@ kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned
+       return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL timestamp read failed: context %u, timestamp %u, errno %d (%s)",
+                        context_id, timestamp, errno, strerror(errno));
+ 
++   kgsl_ts_cache_update(device, context_id, read.timestamp);
++
+    return timestamp_cmp(read.timestamp, timestamp) ? VK_SUCCESS : VK_TIMEOUT;
+ }
+ 
+@@ -880,6 +964,9 @@ kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned
+ static VkResult
+ wait_timestamp_safe(struct tu_device *device, unsigned int context_id, unsigned int timestamp, uint64_t abs_timeout_ns)
+ {
++   if (kgsl_ts_cache_satisfied(device, context_id, timestamp))
++      return VK_SUCCESS;
++
+    struct kgsl_device_waittimestamp_ctxtid wait = {
+       .context_id = context_id,
+       .timestamp = timestamp,
+@@ -892,8 +979,10 @@ wait_timestamp_safe(struct tu_device *device, unsigned int context_id, unsigned
+ 
+       wait.timeout = timeout_ms;
+       int ret = ioctl(device->fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &wait);
+-      if (ret == 0)
++      if (ret == 0) {
++         kgsl_ts_cache_update(device, context_id, timestamp);
+          return VK_SUCCESS;
++      }
+ 
+       const int error = errno;
+       if (error != EINTR && error != EAGAIN)
+-- 
+2.54.0 (Apple Git-157)
+

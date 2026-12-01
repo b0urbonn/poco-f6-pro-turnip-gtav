@@ -1,0 +1,104 @@
+name: Build Poco F6 Pro Turnip (GTA V)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "patches/**"
+      - "build.sh"
+      - "config.env"
+      - "dxvk.conf"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Mesa Git tag or branch (blank = config.env default, e.g. mesa-26.3.1 or main)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-turnip:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Load build configuration
+        id: cfg
+        run: |
+          source config.env
+          REF="${{ github.event.inputs.mesa_ref }}"
+          REF="${REF:-$MESA_REF}"
+          SHA="$(git ls-remote "$MESA_REPO" "$REF" | awk '{print $1}' | head -n 1 | cut -c1-7)"
+          if [ -z "$SHA" ]; then
+            SHA="custom"
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "ndk=$NDK_VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build python3-pip python3-mako python3-yaml python3-packaging \
+            glslang-tools bison flex pkg-config ccache zip unzip patchelf libdrm-dev curl git
+          python3 -m pip install --user --break-system-packages "meson>=1.7.0" packaging mako pyyaml
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/meson" --version
+
+      - name: Download & extract Android NDK
+        id: ndk
+        run: |
+          NDK_DIR="android-ndk-${{ steps.cfg.outputs.ndk }}"
+          curl -fsSL -o "$RUNNER_TEMP/ndk.zip" "https://dl.google.com/android/repository/${NDK_DIR}-linux.zip"
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/ndk.zip"
+          echo "ndk-path=$RUNNER_TEMP/$NDK_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-turnip-a740-${{ steps.cfg.outputs.ref }}-${{ steps.cfg.outputs.sha }}
+          restore-keys: |
+            ccache-turnip-a740-${{ steps.cfg.outputs.ref }}-
+            ccache-turnip-a740-
+
+      - name: Compile & package Turnip drivers
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          chmod +x ./build.sh
+          ./build.sh "${{ steps.cfg.outputs.ref }}"
+
+      - name: Upload AdrenoTools driver artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-PocoF6Pro-A740-GTAV-${{ steps.cfg.outputs.ref }}-${{ steps.cfg.outputs.sha }}
+          path: |
+            dist/*.zip
+            dist/dxvk.conf
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BUILD_VER="$(cat dist/build_version.txt)"
+          TAG="turnip-a740-${BUILD_VER}"
+          cat <<'EOF' > "$RUNNER_TEMP/release_notes.md"
+          Custom Mesa Turnip AdrenoTools driver packages built for **Poco F6 Pro (Snapdragon 8 Gen 2 / Adreno 740)** running **Project Fuzzy GTA V (`com.thegwchr.fuzzy`)**.
+
+          ### Which ZIP should I import?
+          - **`*HyperOS*.zip` (Recommended)**: Enables `enable_tp_ubwc_flag_hint` for Xiaomi HyperOS firmware on Poco F6 Pro to prevent UBWC texture stripes/flickering, plus all GTA V / DXVK / KGSL optimizations.
+          - **`*LegacyBlob*.zip`**: Same GTA V / Adreno 740 optimizations with `enable_tp_ubwc_flag_hint=False` if your device runs an older MIUI / HyperOS 1 `v6xx` vendor GPU blob.
+          - **`dxvk.conf`**: Optional DXVK config tuned for Poco F6 Pro (4 GB VRAM cap + async GPL shader compile).
+          EOF
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" dist/*.zip dist/dxvk.conf \
+            --title "Poco F6 Pro Turnip (Adreno 740 / GTA V) — Mesa ${BUILD_VER}" \
+            --notes-file "$RUNNER_TEMP/release_notes.md"

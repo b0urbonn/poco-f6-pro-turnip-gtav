@@ -1,0 +1,36 @@
+From 3def88d0af1bbc05a78b5d71b7adc35653363571 Mon Sep 17 00:00:00 2001
+From: b0urbonn <b0urbonn@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:40:58 +0800
+Subject: [PATCH 3/4] tu: enlarge pipeline suballocator to 512 KiB and warm up
+ VSC streams
+
+---
+ src/freedreno/vulkan/tu_device.cc | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 2819821..a9a25a8 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3053,15 +3053,15 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+       device->vsc_draw_strm_pitch = 0x4000  + VSC_PAD;
+       device->vsc_prim_strm_pitch = 0x80000 + VSC_PAD;
+    } else {
+-      device->vsc_draw_strm_pitch = 0x1000 + VSC_PAD;
+-      device->vsc_prim_strm_pitch = 0x4000 + VSC_PAD;
++      device->vsc_draw_strm_pitch = 0x2000  + VSC_PAD;
++      device->vsc_prim_strm_pitch = 0x10000 + VSC_PAD;
+    }
+ 
+    if (device->vk.enabled_features.customBorderColors)
+       global_size += TU_BORDER_COLOR_COUNT * sizeof(struct bcolor_entry);
+ 
+    tu_bo_suballocator_init(
+-      &device->pipeline_suballoc, device, 128 * 1024,
++      &device->pipeline_suballoc, device, 512 * 1024,
+       static_cast<enum tu_bo_alloc_flags>(TU_BO_ALLOC_GPU_READ_ONLY |
+                                           TU_BO_ALLOC_ALLOW_DUMP |
+                                           TU_BO_ALLOC_INTERNAL_RESOURCE |
+-- 
+2.54.0 (Apple Git-157)
+
