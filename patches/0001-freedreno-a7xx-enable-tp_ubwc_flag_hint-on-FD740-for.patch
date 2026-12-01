@@ -1,7 +1,7 @@
-From 27583662c1eef0c1b47b660a4ed5cfd4a4ea952f Mon Sep 17 00:00:00 2001
+From 52a27c51af6af6faf418fe2c6481655709587da9 Mon Sep 17 00:00:00 2001
 From: b0urbonn <b0urbonn@users.noreply.github.com>
-Date: Tue, 1 Dec 2026 20:40:58 +0800
-Subject: [PATCH 1/4] freedreno/a7xx: enable tp_ubwc_flag_hint on FD740 for
+Date: Tue, 1 Dec 2026 21:19:12 +0800
+Subject: [PATCH 1/5] freedreno/a7xx: enable tp_ubwc_flag_hint on FD740 for
  HyperOS
 
 ---

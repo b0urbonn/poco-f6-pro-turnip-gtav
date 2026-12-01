@@ -1,15 +1,15 @@
-From 6133adbea627a7f126f00e16b3110f01d7fd72be Mon Sep 17 00:00:00 2001
+From cd23e1bd7f44563d9dc69acc03c06a1b98a1b989 Mon Sep 17 00:00:00 2001
 From: b0urbonn <b0urbonn@users.noreply.github.com>
-Date: Tue, 1 Dec 2026 20:40:58 +0800
-Subject: [PATCH 4/4] tu/kgsl: cache retired context timestamps to reduce fence
- poll ioctls
+Date: Tue, 1 Dec 2026 21:19:12 +0800
+Subject: [PATCH 4/5] tu/kgsl: request high-priority draw context and cache
+ retired timestamps
 
 ---
- src/freedreno/vulkan/tu_knl_kgsl.cc | 91 ++++++++++++++++++++++++++++-
- 1 file changed, 90 insertions(+), 1 deletion(-)
+ src/freedreno/vulkan/tu_knl_kgsl.cc | 106 ++++++++++++++++++++++++++--
+ 1 file changed, 100 insertions(+), 6 deletions(-)
 
 diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
-index 8a64836..4bed113 100644
+index 8a64836..137532e 100644
 --- a/src/freedreno/vulkan/tu_knl_kgsl.cc
 +++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
 @@ -7,6 +7,7 @@
@@ -20,7 +20,7 @@ index 8a64836..4bed113 100644
  #include <stdint.h>
  #include <sys/ioctl.h>
  #include <sys/mman.h>
-@@ -47,6 +48,9 @@ safe_ioctl(int fd, unsigned long request, void *arg)
+@@ -47,20 +48,29 @@ safe_ioctl(int fd, unsigned long request, void *arg)
     return ret;
  }
  
@@ -30,15 +30,32 @@ index 8a64836..4bed113 100644
  static int
  kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
  {
-@@ -61,6 +65,7 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
-       return ret;
++   const uint32_t base_flags = KGSL_CONTEXT_SAVE_GMEM |
++                               KGSL_CONTEXT_NO_GMEM_ALLOC |
++                               KGSL_CONTEXT_PREAMBLE;
+    struct kgsl_drawctxt_create req = {
+-      .flags = KGSL_CONTEXT_SAVE_GMEM |
+-              KGSL_CONTEXT_NO_GMEM_ALLOC |
+-              KGSL_CONTEXT_PREAMBLE,
++      .flags = base_flags | (2u << KGSL_CONTEXT_PRIORITY_SHIFT),
+    };
+ 
+    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
+-   if (ret)
+-      return ret;
++   if (ret) {
++      req.flags = base_flags;
++      ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
++      if (ret)
++         return ret;
++   }
  
     queue->msm_queue_id = req.drawctxt_id;
 +   kgsl_ts_cache_invalidate(dev, queue->msm_queue_id);
  
     return 0;
  }
-@@ -68,6 +73,8 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+@@ -68,6 +78,8 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
  static void
  kgsl_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
  {
@@ -47,7 +64,7 @@ index 8a64836..4bed113 100644
     struct kgsl_drawctxt_destroy req = {
        .drawctxt_id = queue->msm_queue_id,
     };
-@@ -859,9 +866,84 @@ kgsl_timestamp_error(
+@@ -859,9 +871,84 @@ kgsl_timestamp_error(
                      operation, context_id, timestamp, error, strerror(error));
  }
  
@@ -132,7 +149,7 @@ index 8a64836..4bed113 100644
     struct kgsl_cmdstream_readtimestamp_ctxtid read = {
        .context_id = context_id,
        .type = KGSL_TIMESTAMP_RETIRED,
-@@ -871,6 +953,8 @@ kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned
+@@ -871,6 +958,8 @@ kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned
        return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL timestamp read failed: context %u, timestamp %u, errno %d (%s)",
                         context_id, timestamp, errno, strerror(errno));
  
@@ -141,7 +158,7 @@ index 8a64836..4bed113 100644
     return timestamp_cmp(read.timestamp, timestamp) ? VK_SUCCESS : VK_TIMEOUT;
  }
  
-@@ -880,6 +964,9 @@ kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned
+@@ -880,6 +969,9 @@ kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned
  static VkResult
  wait_timestamp_safe(struct tu_device *device, unsigned int context_id, unsigned int timestamp, uint64_t abs_timeout_ns)
  {
@@ -151,7 +168,7 @@ index 8a64836..4bed113 100644
     struct kgsl_device_waittimestamp_ctxtid wait = {
        .context_id = context_id,
        .timestamp = timestamp,
-@@ -892,8 +979,10 @@ wait_timestamp_safe(struct tu_device *device, unsigned int context_id, unsigned
+@@ -892,8 +984,10 @@ wait_timestamp_safe(struct tu_device *device, unsigned int context_id, unsigned
  
        wait.timeout = timeout_ms;
        int ret = ioctl(device->fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &wait);

@@ -103,7 +103,7 @@ configure_and_compile() {
   local lto_mode="$1"
   local lto_args=(-Db_lto=false)
   if [ "$lto_mode" = "thin" ]; then
-    lto_args=(-Db_lto=true -Db_lto_mode=thin)
+    lto_args=(-Db_lto=true -Db_lto_mode=thin -Dallow-broken-lto=true)
   fi
 
   rm -rf "$WORK/build"
@@ -184,7 +184,7 @@ package_adrenotools_zip() {
   "name": "$display_name",
   "description": "$description",
   "author": "b0urbonn",
-  "packageVersion": "1",
+  "packageVersion": "2",
   "vendor": "Mesa",
   "driverVersion": "Mesa $MESA_VER ($MESA_SHA)",
   "minApi": $MIN_API_META,
@@ -199,11 +199,11 @@ EOF
   echo "==> Packaged: $zip_path ($(du -h "$zip_path" | cut -f1))"
 }
 
-# 1. Package primary HyperOS-tuned Poco F6 Pro driver (enable_tp_ubwc_flag_hint = True)
+# 1. Package primary HyperOS 2 tuned Poco F6 Pro v2 driver (enable_tp_ubwc_flag_hint = True)
 package_adrenotools_zip \
-  "HyperOS" \
-  "Turnip A740 Poco F6 Pro (GTA V HyperOS)" \
-  "Tuned for Poco F6 Pro (SD 8 Gen 2 / A740) + Fuzzy GTA V: HyperOS UBWC fix, IOCOHERENT cached RAM, DXVK/RAGE driconf, KGSL fence cache (LTO: $LTO_USED)"
+  "v2-HyperOS2-12GB" \
+  "Turnip v2 A740 Poco F6 Pro (GTA V HyperOS 2)" \
+  "v2 for Poco F6 Pro (12GB / HyperOS 2): UBWC fix, ThinLTO ($LTO_USED), 4-thread parallel shader compile, KGSL hi-prio + fence cache, 35% UMA cap & IOCOHERENT"
 
 # 2. Build & package fallback variant for older v6xx vendor GPU blobs (enable_tp_ubwc_flag_hint = False)
 echo "==> Building incremental LegacyBlob variant (enable_tp_ubwc_flag_hint=False for older v6xx ROMs)"
@@ -212,7 +212,6 @@ p = "src/freedreno/common/freedreno_devices.py"
 s = open(p).read()
 t = "[a7xx_base, a7xx_gen2, GPUProps(enable_tp_ubwc_flag_hint = True)]"
 assert t in s, "Expected FD740 UBWC override not found"
-# Replace only the FD740 occurrence (near FD740 chip_id)
 idx = s.index("name=\"FD740\"")
 pos = s.index(t, idx)
 s = s[:pos] + "[a7xx_base, a7xx_gen2]" + s[pos+len(t):]
@@ -221,15 +220,32 @@ open(p, "w").write(s)
 ninja -C "$WORK/build" src/freedreno/vulkan/libvulkan_freedreno.so
 
 package_adrenotools_zip \
-  "LegacyBlob" \
-  "Turnip A740 Poco F6 Pro (GTA V Legacy v6xx)" \
-  "Tuned for Poco F6 Pro (SD 8 Gen 2 / A740) + Fuzzy GTA V on older MIUI/HyperOS 1 v6xx vendor firmware (UBWC hint off, LTO: $LTO_USED)"
+  "v2-LegacyBlob-12GB" \
+  "Turnip v2 A740 Poco F6 Pro (GTA V Legacy v6xx)" \
+  "v2 for Poco F6 Pro (12GB) on older MIUI/HyperOS 1 v6xx vendor firmware (UBWC hint off, LTO: $LTO_USED)"
+
+# 3. Package companion Magisk / KernelSU / APatch Root Booster module (for rooted Poco F6 Pro HyperOS 2)
+if [ -d "$ROOT/magisk-booster" ]; then
+  echo "==> Packaging Magisk / KernelSU companion root booster module"
+  MOD_STAGE="$WORK/magisk-booster-stage"
+  MOD_ZIP="$OUT/PocoF6Pro-GTAV-HyperOS2-12GB-RootBooster-Magisk-KSU.zip"
+  rm -rf "$MOD_STAGE"
+  cp -R "$ROOT/magisk-booster" "$MOD_STAGE"
+  if [ -f "$ROOT/dxvk.conf" ]; then
+    cp "$ROOT/dxvk.conf" "$MOD_STAGE/dxvk.conf"
+  fi
+  (
+    cd "$MOD_STAGE"
+    zip -9 -r "$MOD_ZIP" . -x "*.DS_Store"
+  )
+  echo "==> Packaged: $MOD_ZIP ($(du -h "$MOD_ZIP" | cut -f1))"
+fi
 
 # Copy recommended dxvk.conf alongside driver zips for convenience
 if [ -f "$ROOT/dxvk.conf" ]; then
   cp "$ROOT/dxvk.conf" "$OUT/dxvk.conf"
 fi
 
-echo "$MESA_VER-$MESA_SHA" > "$OUT/build_version.txt"
+echo "v2-$MESA_VER-$MESA_SHA" > "$OUT/build_version.txt"
 echo "==> All packages built successfully in $OUT:"
 ls -lh "$OUT"

@@ -1,0 +1,265 @@
+From 9ee23b054a15d8d0a062cf5fa103021dae56ccb8 Mon Sep 17 00:00:00 2001
+From: b0urbonn <b0urbonn@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:19:12 +0800
+Subject: [PATCH 5/5] tu/pipeline: parallelize graphics and compute pipeline
+ batch compilation
+
+---
+ src/freedreno/vulkan/tu_pipeline.cc | 213 ++++++++++++++++++++++++++++
+ 1 file changed, 213 insertions(+)
+
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index f220400..54aa10e 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -9,6 +9,9 @@
+ 
+ #include "tu_pipeline.h"
+ 
++#include <atomic>
++#include <pthread.h>
++
+ #include "nir/nir.h"
+ #include "nir/nir_builder.h"
+ #include "nir/nir_serialize.h"
+@@ -4917,6 +4920,106 @@ tu_graphics_pipeline_create(VkDevice device,
+    return result;
+ }
+ 
++template <chip CHIP>
++struct tu_par_gfx_ctx {
++   VkDevice device;
++   VkPipelineCache cache;
++   uint32_t count;
++   const VkGraphicsPipelineCreateInfo *infos;
++   VkPipeline *pipelines;
++   VkResult *results;
++   std::atomic<uint32_t> next;
++};
++
++template <chip CHIP>
++static void *
++tu_par_gfx_worker(void *arg)
++{
++   tu_par_gfx_ctx<CHIP> *c = static_cast<tu_par_gfx_ctx<CHIP> *>(arg);
++   for (;;) {
++      uint32_t idx = c->next.fetch_add(1, std::memory_order_relaxed);
++      if (idx >= c->count)
++         break;
++      VkPipelineCreateFlags2KHR flags =
++         vk_graphics_pipeline_create_flags(&c->infos[idx]);
++      c->results[idx] = tu_graphics_pipeline_create<CHIP>(
++         c->device, c->cache, &c->infos[idx], flags, NULL, &c->pipelines[idx]);
++   }
++   return NULL;
++}
++
++template <chip CHIP>
++static bool
++tu_try_parallel_graphics_pipelines(VkDevice device,
++                                   VkPipelineCache pipelineCache,
++                                   uint32_t count,
++                                   const VkGraphicsPipelineCreateInfo *infos,
++                                   VkPipeline *pipelines,
++                                   VkResult *final_result)
++{
++   static const uint32_t cap = static_cast<uint32_t>(
++      CLAMP(debug_get_num_option("TU_PAR_PIPELINES", 4), 0, 8));
++   if (cap < 2 || count < 2)
++      return false;
++
++   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
++   if (cache && (cache->flags & VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT))
++      return false;
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (vk_graphics_pipeline_create_flags(&infos[i]) &
++          VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR)
++         return false;
++   }
++
++   uint32_t nthreads = MIN2(cap, count);
++   VkResult *results = static_cast<VkResult *>(calloc(count, sizeof(VkResult)));
++   tu_par_gfx_ctx<CHIP> *ctx = new tu_par_gfx_ctx<CHIP>();
++   if (!results || !ctx) {
++      free(results);
++      delete ctx;
++      return false;
++   }
++
++   ctx->device = device;
++   ctx->cache = pipelineCache;
++   ctx->count = count;
++   ctx->infos = infos;
++   ctx->pipelines = pipelines;
++   ctx->results = results;
++   ctx->next.store(0, std::memory_order_relaxed);
++
++   pthread_t threads[8];
++   uint32_t started = 0;
++   pthread_attr_t attr;
++   bool have_attr = pthread_attr_init(&attr) == 0;
++   if (have_attr)
++      pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
++
++   for (uint32_t t = 0; t + 1 < nthreads; t++) {
++      if (pthread_create(&threads[started], have_attr ? &attr : NULL,
++                         tu_par_gfx_worker<CHIP>, ctx) == 0)
++         started++;
++   }
++   if (have_attr)
++      pthread_attr_destroy(&attr);
++
++   tu_par_gfx_worker<CHIP>(ctx);
++   for (uint32_t t = 0; t < started; t++)
++      pthread_join(threads[t], NULL);
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (results[i] != VK_SUCCESS) {
++         *final_result = results[i];
++         pipelines[i] = VK_NULL_HANDLE;
++      }
++   }
++
++   free(results);
++   delete ctx;
++   return true;
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateGraphicsPipelines(VkDevice device,
+@@ -4930,6 +5033,11 @@ tu_CreateGraphicsPipelines(VkDevice device,
+    VkResult final_result = VK_SUCCESS;
+    uint32_t i = 0;
+ 
++   if (!pAllocator &&
++       tu_try_parallel_graphics_pipelines<CHIP>(
++          device, pipelineCache, count, pCreateInfos, pPipelines, &final_result))
++      return final_result;
++
+    for (; i < count; i++) {
+       VkPipelineCreateFlags2KHR flags =
+          vk_graphics_pipeline_create_flags(&pCreateInfos[i]);
+@@ -5121,6 +5229,106 @@ fail:
+    return result;
+ }
+ 
++template <chip CHIP>
++struct tu_par_comp_ctx {
++   VkDevice device;
++   VkPipelineCache cache;
++   uint32_t count;
++   const VkComputePipelineCreateInfo *infos;
++   VkPipeline *pipelines;
++   VkResult *results;
++   std::atomic<uint32_t> next;
++};
++
++template <chip CHIP>
++static void *
++tu_par_comp_worker(void *arg)
++{
++   tu_par_comp_ctx<CHIP> *c = static_cast<tu_par_comp_ctx<CHIP> *>(arg);
++   for (;;) {
++      uint32_t idx = c->next.fetch_add(1, std::memory_order_relaxed);
++      if (idx >= c->count)
++         break;
++      VkPipelineCreateFlags2KHR flags =
++         vk_compute_pipeline_create_flags(&c->infos[idx]);
++      c->results[idx] = tu_compute_pipeline_create<CHIP>(
++         c->device, c->cache, &c->infos[idx], flags, NULL, &c->pipelines[idx]);
++   }
++   return NULL;
++}
++
++template <chip CHIP>
++static bool
++tu_try_parallel_compute_pipelines(VkDevice device,
++                                  VkPipelineCache pipelineCache,
++                                  uint32_t count,
++                                  const VkComputePipelineCreateInfo *infos,
++                                  VkPipeline *pipelines,
++                                  VkResult *final_result)
++{
++   static const uint32_t cap = static_cast<uint32_t>(
++      CLAMP(debug_get_num_option("TU_PAR_PIPELINES", 4), 0, 8));
++   if (cap < 2 || count < 2)
++      return false;
++
++   VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
++   if (cache && (cache->flags & VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT))
++      return false;
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (vk_compute_pipeline_create_flags(&infos[i]) &
++          VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR)
++         return false;
++   }
++
++   uint32_t nthreads = MIN2(cap, count);
++   VkResult *results = static_cast<VkResult *>(calloc(count, sizeof(VkResult)));
++   tu_par_comp_ctx<CHIP> *ctx = new tu_par_comp_ctx<CHIP>();
++   if (!results || !ctx) {
++      free(results);
++      delete ctx;
++      return false;
++   }
++
++   ctx->device = device;
++   ctx->cache = pipelineCache;
++   ctx->count = count;
++   ctx->infos = infos;
++   ctx->pipelines = pipelines;
++   ctx->results = results;
++   ctx->next.store(0, std::memory_order_relaxed);
++
++   pthread_t threads[8];
++   uint32_t started = 0;
++   pthread_attr_t attr;
++   bool have_attr = pthread_attr_init(&attr) == 0;
++   if (have_attr)
++      pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
++
++   for (uint32_t t = 0; t + 1 < nthreads; t++) {
++      if (pthread_create(&threads[started], have_attr ? &attr : NULL,
++                         tu_par_comp_worker<CHIP>, ctx) == 0)
++         started++;
++   }
++   if (have_attr)
++      pthread_attr_destroy(&attr);
++
++   tu_par_comp_worker<CHIP>(ctx);
++   for (uint32_t t = 0; t < started; t++)
++      pthread_join(threads[t], NULL);
++
++   for (uint32_t i = 0; i < count; i++) {
++      if (results[i] != VK_SUCCESS) {
++         *final_result = results[i];
++         pipelines[i] = VK_NULL_HANDLE;
++      }
++   }
++
++   free(results);
++   delete ctx;
++   return true;
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR VkResult VKAPI_CALL
+ tu_CreateComputePipelines(VkDevice device,
+@@ -5134,6 +5342,11 @@ tu_CreateComputePipelines(VkDevice device,
+    VkResult final_result = VK_SUCCESS;
+    uint32_t i = 0;
+ 
++   if (!pAllocator &&
++       tu_try_parallel_compute_pipelines<CHIP>(
++          device, pipelineCache, count, pCreateInfos, pPipelines, &final_result))
++      return final_result;
++
+    for (; i < count; i++) {
+       VkPipelineCreateFlags2KHR flags =
+          vk_compute_pipeline_create_flags(&pCreateInfos[i]);
+-- 
+2.54.0 (Apple Git-157)
+
